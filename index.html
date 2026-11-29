@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Happy Birthday Nana</title>
+<style>
+html, body { margin: 0; height: 100%; background: #000; overflow: hidden; overscroll-behavior: none;
+             -webkit-user-select: none; user-select: none; }
+#main   { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+#canvas { display: block; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+#code   { position: absolute; left: 12px; width: 126px; color: #fff; direction: rtl; text-align: right;
+          font: 12px/22px Tahoma, "Segoe UI", Arial, sans-serif; }
+#code .t { font-size: 21px; line-height: 32px; font-weight: 700; margin-bottom: 6px; }
+.cur    { animation: blink 1s steps(1) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+#re     { position: absolute; left: 50%; transform: translateX(-50%); padding: 8px 22px; font: 14px Arial, sans-serif; color: #ffb6c1;
+          background: none; border: 1px solid rgba(255,182,193,.6); border-radius: 20px; cursor: pointer; }
+#re:active { background: rgba(255,182,193,.15); }
+</style>
+</head>
+<body>
+<main id="main"><canvas id="canvas"></canvas><div id="code"></div></main>
+<script>
+(() => {
+  'use strict';
+
+  /* ============ CONFIG ============
+     Mobile-first: fixed 420 x 640 stage, centered and scaled to the phone screen.
+     The heart starts at the center, then the tree slides right and the text types on the left (like the video).
+     G = ground line, f = tree scale. */
+  const W = 420, H = 640, G = 570, f = 0.45, DT = 1000 / 60, CX = 570, OX = 270;   // OX = left edge of the cropped tree layer (design px)
+  const C = {
+    pink:   '#ffb6c1',
+    seed:   { w: 72, min: 0.27, shrink: 0.95, fall: 5 },
+    ground: { speed: 4 },
+    move:   { dx: 62, ms: 800 },        // tree slides right to make room for the text
+    grow:   { steps: 3, kid: 0.6, tip: 1.2 },
+    bloom:  { n: 700, per: 10, grow: 20, min: 24, max: 44, top: 36, w: 540, h: 480 },  // symmetric heart canopy
+    type:   { ms: 52 }
+  };
+  const PALETTE = ['#ff2d75', '#f0509a', '#e83e8c', '#d63ad6', '#ff4a3d', '#ff7a3c',
+                   '#ffa733', '#ffd23a', '#fff0a8', '#ffc4d6', '#ff6f9c', '#ff9ab8'];
+  const LINES = [                       // [css class, text]  ('t' = big title)
+    ['t', 'تولدت مبارککک\u00A0\u{1FAC0}'],
+    ['', 'امیدوارم امسال برات یکی از بهترین سالای زندگیت باشه، پر از اتفاقای خوب و چیزایی که مدت‌ها منتظرشون بودی.\u2728\u2764\uFE0F']
+  ];
+
+  /* branch = [x1, y1, ctrlX, ctrlY, x2, y2, radius, steps, children?]  (design px, quadratic bezier)
+     Right-side branches are mirrored around the trunk -> symmetric tree, tips stay inside the heart. */
+  const R0 = [
+    [572, 500, 640, 470, 690, 415, 11, 90, [[630, 470, 648, 452, 655, 442, 3, 50]]],
+    [575, 400, 650, 340, 760, 290, 9, 100, [[668, 352, 710, 332, 770, 326, 3, 60]]],
+    [573, 320, 640, 230, 730, 150, 7, 100, [[648, 228, 678, 192, 690, 125, 2, 60]]],
+    [572, 262, 610, 190, 640, 100, 3, 50]
+  ];
+  const mir = b => b.map((v, i) => i < 6 ? (i % 2 ? v : 2 * CX - v) : Array.isArray(v) ? v.map(mir) : v);
+  const TREE = [570, 680, 578, 420, 570, 250, 28, 100, [...R0, ...R0.map(mir)]];
+
+  /* ============ SETUP ============ */
+  const $ = id => document.getElementById(id);
+  const main = $('main'), cv = $('canvas'), ctx = cv.getContext('2d'), box = $('code');
+  const layer = document.createElement('canvas'), lx = layer.getContext('2d');
+  let S, k, R, Lr, raf = 0, last = 0, acc = 0, timer = 0;
+  const rnd = (a, b) => a + Math.random() * (b - a);
+
+  const HP = new Path2D();   // one unit heart reused for every bloom (cheap)
+  HP.moveTo(0, .5);
+  HP.bezierCurveTo(-.55, .12, -.55, -.42, -.27, -.42); HP.bezierCurveTo(-.1, -.42, 0, -.3, 0, -.18);
+  HP.bezierCurveTo(0, -.3, .1, -.42, .27, -.42);       HP.bezierCurveTo(.55, -.42, .55, .12, 0, .5);
+  HP.closePath();
+  const heart = (c, x, y, w, r, m) => {   // m = canvas scale
+    const s = Math.sin(r) * w, q = Math.cos(r) * w;
+    c.setTransform(q * m, s * m, -s * .85 * m, q * .85 * m, x * m, y * m); c.fill(HP); c.setTransform(m, 0, 0, m, 0, 0);
+  };
+
+  function fit() {
+    k = Math.min(innerWidth / W, innerHeight / H);
+    main.style.transform = `scale(${k})`;
+    main.style.left = (innerWidth - W * k) / 2 + 'px';
+    main.style.top  = (innerHeight - H * k) / 2 + 'px';
+  }
+  function layout() {
+    main.style.width = cv.style.width = W + 'px'; main.style.height = cv.style.height = H + 'px';
+    fit();
+    R = Math.min(2, Math.max(1, (devicePixelRatio || 1) * k)); Lr = f * R;        // sharp, but light
+    cv.width = W * R; cv.height = H * R;
+    layer.width = 600 * Lr; layer.height = 680 * Lr;
+    ctx.setTransform(R, 0, 0, R, 0, 0); lx.setTransform(Lr, 0, 0, Lr, 0, 0);
+    box.style.top = G - 644 * f + 8 + 'px';
+  }
+
+  function build(d, p) {
+    const b = { p: [[d[0], d[1]], [d[2], d[3]], [d[4], d[5]]], r: d[6], n: d[7], i: 0, on: !p, kids: [] };
+    S.br.push(b);
+    (d[8] || []).forEach(q => b.kids.push(build(q, b)));
+    return b;
+  }
+  function init() {                        // also used by Replay
+    clearTimeout(timer); cancelAnimationFrame(raf); raf = 0;
+    const old = $('re'); if (old) old.remove();
+    S = { ph: 'intro', sc: 1, sy: H / 2, ox: 0, mt: 0, gl: 0, g: false, made: 0, lo: 0, bl: [], br: [] };
+    build(TREE, null);
+    lx.clearRect(0, 0, 600, 680); box.textContent = ''; cv.style.cursor = 'default';
+    render();
+  }
+
+  /* ============ GROW / BLOOM ============ */
+  function growTree() {
+    let busy = false; lx.fillStyle = C.pink;
+    for (const b of S.br) {
+      if (!b.on) { busy = true; continue; }
+      if (b.i > b.n) continue;
+      busy = true;
+      for (let j = 0; j < C.grow.steps && b.i <= b.n; j++, b.i++) {
+        const t = b.i / b.n, u = 1 - t, [a, c, e] = b.p;
+        lx.beginPath();
+        lx.arc(u * u * a[0] + 2 * u * t * c[0] + t * t * e[0] - OX, u * u * a[1] + 2 * u * t * c[1] + t * t * e[1],
+               Math.max(C.grow.tip, b.r * u), 0, 6.2832);
+        lx.fill();
+      }
+      if (b.i >= b.n * C.grow.kid) b.kids.forEach(q => { q.on = true; });
+    }
+    return !busy;
+  }
+  function newBloom() {                    // random point inside a symmetric heart
+    const o = C.bloom;
+    for (;;) {
+      const x = CX + rnd(-.5, .5) * o.w, y = o.top + Math.random() * o.h;
+      const u = (x - CX) / (o.w / 2) * 1.139, v = 1.25 - (y - o.top) / o.h * 2.25, a = u * u + v * v - 1;
+      if (a * a * a - u * u * v * v * v <= 0)
+        return { x, y, t: 0, s: rnd(o.min, o.max), r: rnd(-.9, .9), c: PALETTE[Math.random() * PALETTE.length | 0] };
+    }
+  }
+
+  /* ============ STEP (fixed 60 fps) ============ */
+  function step() {
+    const s = S, B = C.bloom;
+    if (s.g) s.gl = Math.min(s.gl + C.ground.speed, W / 2);
+    if (s.ph === 'shrink') {
+      s.sc *= C.seed.shrink;
+      if (s.sc <= C.seed.min) { s.sc = C.seed.min; s.ph = 'fall'; s.g = true; }
+    } else if (s.ph === 'fall') {
+      s.sy += C.seed.fall;
+      if (s.sy >= G - 10) s.ph = 'grow';
+    } else if (s.ph === 'grow') {
+      if (growTree()) s.ph = 'bloom';
+    } else if (s.ph === 'bloom') {
+      for (let j = 0; j < B.per && s.made < B.n; j++, s.made++) s.bl.push(newBloom());
+      while (s.lo < s.bl.length && s.bl[s.lo].t >= B.grow) s.lo++;     // skip finished blooms
+      for (let i = s.lo; i < s.bl.length; i++) {
+        const b = s.bl[i]; b.t++;
+        lx.fillStyle = b.c; heart(lx, b.x - OX, b.y, b.s * (1 - Math.pow(1 - b.t / B.grow, 3)), b.r, Lr);
+      }
+      if (s.made >= B.n && s.lo >= s.bl.length) s.ph = 'move';
+    } else if (s.ph === 'move') {
+      s.mt += DT;
+      const t = Math.min(1, s.mt / C.move.ms);
+      s.ox = C.move.dx * (t < .5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+      if (t >= 1) { s.ph = 'done'; typewriter(); }
+    }
+  }
+
+  /* ============ RENDER ============ */
+  function hint() {
+    const x = W / 2, y = H / 2;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(255,255,255,.55)'; ctx.fillStyle = 'rgba(255,200,210,.85)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x + 32, y + 8); ctx.lineTo(x + 44, y + 22); ctx.lineTo(x + 170, y + 22); ctx.stroke();
+    ctx.font = '13px Verdana, Arial, sans-serif';
+    ctx.fillText('Click Me :)', x + 50, y - 2); ctx.fillText('Birthday Queen !', x + 50, y + 16);
+    ctx.restore();
+  }
+  function render() {
+    const s = S, seed = s.ph === 'intro' || s.ph === 'shrink' || s.ph === 'fall';
+    ctx.clearRect(0, 0, W, H);
+    if (seed) { ctx.fillStyle = C.pink; heart(ctx, W / 2, s.sy, C.seed.w * s.sc, 0, R); if (s.ph === 'intro') hint(); }
+    if (s.gl) { ctx.fillStyle = '#fff'; ctx.fillRect(W / 2 - s.gl, G - 3, s.gl * 2, 3); }
+    if (!seed) ctx.drawImage(layer, W / 2 + s.ox + (OX - CX) * f, G - 680 * f, 600 * f, 680 * f);
+  }
+  function loop(now) {                     // runs only while something is animating
+    acc += Math.min(now - last, 100); last = now;
+    while (acc >= DT) { step(); acc -= DT; }
+    render();
+    raf = S.ph === 'done' ? 0 : requestAnimationFrame(loop);
+  }
+  function play() { if (!raf) { last = performance.now(); acc = 0; raf = requestAnimationFrame(loop); } }
+
+  /* ============ TYPEWRITER + REPLAY ============ */
+  function typewriter() {
+    const lines = LINES.map(l => Array.from(l[1])), cur = document.createElement('span');
+    cur.className = 'cur'; cur.textContent = '_';
+    let li = 0, ci = 0, el;
+    (function next() {
+      if (li >= lines.length) {
+        const b = document.createElement('button'); b.id = 're'; b.textContent = 'Replay \u21BB';
+        b.onclick = () => { init(); S.ph = 'shrink'; play(); };
+        b.style.top = G + 24 + 'px'; main.appendChild(b); return;
+      }
+      if (!ci) { el = document.createElement('div'); el.className = LINES[li][0]; el.append('', cur); box.appendChild(el); }
+      el.firstChild.nodeValue += lines[li][ci++];
+      if (ci >= lines[li].length) { li++; ci = 0; }
+      timer = setTimeout(next, C.type.ms);
+    })();
+  }
+
+  /* ============ INPUT ============ */
+  const onSeed = e => {
+    const r = cv.getBoundingClientRect();
+    return Math.hypot((e.clientX - r.left) * W / r.width - W / 2, (e.clientY - r.top) * H / r.height - H / 2) <= 60;
+  };
+  cv.onmousemove = e => { if (S.ph === 'intro') cv.style.cursor = onSeed(e) ? 'pointer' : 'default'; };
+  cv.onclick = e => { if (S.ph === 'intro' && onSeed(e)) { S.ph = 'shrink'; cv.style.cursor = 'default'; play(); } };
+
+  addEventListener('resize', fit);
+  layout(); init();
+})();
+</script>
+</body>
+</html>
